@@ -94,12 +94,13 @@ impl WakatimeExtension {
         language_server_id: &LanguageServerId,
         binary: &str,
         repo: &str,
+        pre_release: bool,
     ) -> Result<PathBuf> {
         let release = zed::latest_github_release(
             repo,
             zed::GithubReleaseOptions {
                 require_assets: true,
-                pre_release: false,
+                pre_release,
             },
         )?;
 
@@ -165,8 +166,14 @@ impl WakatimeExtension {
             }
         }
 
-        let binary_path =
-            self.download(language_server_id, "wakatime-ls", "wakatime/zed-wakatime")?;
+        // Fork releases are tagged vX.Y.Z-waka.N, which GitHub marks as prereleases, and
+        // Zed only matches releases whose prerelease flag equals the one requested.
+        let binary_path = self.download(
+            language_server_id,
+            "wakatime-ls",
+            "buluma/zed-wakatime",
+            true,
+        )?;
 
         self.cached_ls_binary_path = Some(binary_path.clone());
 
@@ -193,8 +200,12 @@ impl WakatimeExtension {
             }
         }
 
-        let binary_path =
-            self.download(language_server_id, "wakatime-cli", "wakatime/wakatime-cli")?;
+        let binary_path = self.download(
+            language_server_id,
+            "wakatime-cli",
+            "wakatime/wakatime-cli",
+            false,
+        )?;
 
         self.cached_wakatime_cli_binary_path = Some(binary_path.clone());
 
