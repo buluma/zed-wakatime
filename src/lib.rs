@@ -168,8 +168,12 @@ impl WakatimeExtension {
 
         // Fork releases are tagged vX.Y.Z-waka.N, which GitHub marks as prereleases, and
         // Zed only matches releases whose prerelease flag equals the one requested.
-        let binary_path =
-            self.download(language_server_id, "wakatime-ls", "buluma/zed-wakatime", true)?;
+        let binary_path = self.download(
+            language_server_id,
+            "wakatime-ls",
+            "buluma/zed-wakatime",
+            true,
+        )?;
 
         self.cached_ls_binary_path = Some(binary_path.clone());
 
