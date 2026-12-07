@@ -18,7 +18,9 @@ targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-wind
 
 [dist.github-custom-runners]
 global = "ubuntu-22.04"
-# GitHub retired the macos-14 image that dist defaults to for this target.
-aarch64-apple-darwin = "macos-15"
+# GitHub retired the macos-14 image that dist defaults to for this target, and hosted
+# macOS arm64 runners are capacity-constrained (jobs went unacquired), so cross-compile
+# from the Intel runner instead.
+aarch64-apple-darwin = "macos-15-intel"
 x86_64-unknown-linux-gnu = "ubuntu-22.04"
 aarch64-unknown-linux-gnu = "ubuntu-22.04"
