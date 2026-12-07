@@ -8,6 +8,9 @@ use std::{
 
 use super::*;
 
+// ((start line, start character), (end line, end character), inserted text)
+type Edit<'a> = ((u32, u32), (u32, u32), &'a str);
+
 struct TestServer {
     service: LspService<WakatimeLanguageServer>,
     directory: PathBuf,
@@ -37,6 +40,7 @@ impl TestServer {
             project_folder: String::new(),
             alternate_project: String::new(),
             document_languages: Mutex::new(HashMap::new()),
+            human_line_changes: Mutex::new(HashMap::new()),
             current_file: Mutex::new(CurrentFile {
                 uri: String::new(),
                 timestamp: Timestamp::now(),
@@ -98,6 +102,39 @@ impl TestServer {
                 text_document: TextDocumentIdentifier::new(uri.clone()),
             })
             .await;
+    }
+
+    async fn edit(&self, uri: &url::Url, changes: &[Edit<'_>]) {
+        self.service
+            .inner()
+            .did_change(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier::new(uri.clone(), 2),
+                content_changes: changes
+                    .iter()
+                    .map(|&((start_line, start_char), (end_line, end_char), text)| {
+                        TextDocumentContentChangeEvent {
+                            range: Some(Range::new(
+                                Position::new(start_line, start_char),
+                                Position::new(end_line, end_char),
+                            )),
+                            range_length: None,
+                            text: text.to_string(),
+                        }
+                    })
+                    .collect(),
+            })
+            .await;
+    }
+
+    /// Returns the --human-line-changes value of the last CLI invocation and consumes it.
+    fn take_human_line_changes(&self) -> Option<String> {
+        let capture = self.directory.join("wakatime-cli.args");
+        let contents = fs::read_to_string(&capture).unwrap();
+        fs::remove_file(capture).unwrap();
+        let args: Vec<_> = contents.lines().collect();
+        args.windows(2)
+            .find(|pair| pair[0] == "--human-line-changes")
+            .map(|pair| pair[1].to_string())
     }
 
     fn assert_language(&self, uri: &url::Url, expected: Option<&str>) {
@@ -174,4 +211,113 @@ async fn closing_only_forgets_that_document_and_unknown_documents_use_guessing()
     server.assert_language(&unknown, None);
     server.save(&unknown).await;
     server.assert_language(&unknown, None);
+}
+
+// Payload shapes below were captured from Zed 1.31: keystrokes, line deletions and
+// pastes arrive as one content change; a reload of a file edited on disk (e.g. by an
+// AI agent) arrives as one notification with a content change per diff hunk.
+
+#[tokio::test]
+async fn reports_net_lines_typed_since_the_last_heartbeat() {
+    let server = TestServer::new();
+    let uri = server.uri("main.rs");
+    server.open(&uri, "rust").await;
+    server.take_human_line_changes();
+    server.edit(&uri, &[((6, 4), (6, 4), "l")]).await;
+    server.edit(&uri, &[((6, 5), (6, 5), "\n    ")]).await;
+    server
+        .edit(&uri, &[((7, 4), (7, 4), "let a = 1;\n    let b = 2;")])
+        .await;
+    server.edit(&uri, &[((8, 0), (9, 0), "")]).await;
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes().as_deref(), Some("1"));
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes(), None);
+}
+
+#[tokio::test]
+async fn reports_negative_net_lines_for_deletions() {
+    let server = TestServer::new();
+    let uri = server.uri("main.rs");
+    server.open(&uri, "rust").await;
+    server.take_human_line_changes();
+    server.edit(&uri, &[((8, 4), (8, 18), "")]).await;
+    server.edit(&uri, &[((2, 0), (5, 0), "")]).await;
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes().as_deref(), Some("-3"));
+}
+
+#[tokio::test]
+async fn ignores_multi_hunk_reloads_of_files_edited_on_disk() {
+    let server = TestServer::new();
+    let uri = server.uri("main.rs");
+    server.open(&uri, "rust").await;
+    server.take_human_line_changes();
+    server.edit(&uri, &[((1, 4), (1, 4), "x")]).await;
+    server
+        .edit(
+            &uri,
+            &[
+                ((1, 12), (1, 13), "10"),
+                ((3, 4), (3, 4), "let c = a * b;\n    let d = c - 1;\n    "),
+                ((6, 24), (6, 24), " + e"),
+            ],
+        )
+        .await;
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes(), None);
+}
+
+#[tokio::test]
+async fn ignores_single_changes_larger_than_fifty_lines() {
+    let server = TestServer::new();
+    let uri = server.uri("main.rs");
+    server.open(&uri, "rust").await;
+    server.take_human_line_changes();
+    server.edit(&uri, &[((0, 0), (0, 0), "x")]).await;
+    let paste = "line\n".repeat(51);
+    server.edit(&uri, &[((1, 0), (1, 0), paste.as_str())]).await;
+    server.edit(&uri, &[((0, 1), (0, 1), "\n")]).await;
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes().as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn omits_line_changes_without_typing_in_that_file() {
+    let server = TestServer::new();
+    let uri = server.uri("main.rs");
+    server.open(&uri, "rust").await;
+    server.take_human_line_changes();
+    server
+        .edit(&uri, &[((1, 0), (1, 0), "let a = 1;\nlet b = 2;\n")])
+        .await;
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes(), None);
+}
+
+#[tokio::test]
+async fn keeps_line_changes_of_throttled_edits_for_the_next_heartbeat() {
+    let server = TestServer::new();
+    let uri = server.uri("main.rs");
+    server.open(&uri, "rust").await;
+    server.take_human_line_changes();
+    server.edit(&uri, &[((0, 0), (0, 0), "\n")]).await;
+    assert!(!server.directory.join("wakatime-cli.args").exists());
+    server.edit(&uri, &[((1, 0), (1, 0), "x")]).await;
+    server.save(&uri).await;
+    assert_eq!(server.take_human_line_changes().as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn keeps_line_changes_per_file() {
+    let server = TestServer::new();
+    let first = server.uri("a.rs");
+    let second = server.uri("b.rs");
+    server.open(&first, "rust").await;
+    server.take_human_line_changes();
+    server.edit(&first, &[((0, 0), (0, 0), "\n")]).await;
+    server.open(&second, "rust").await;
+    assert_eq!(server.take_human_line_changes(), None);
+    server.save(&first).await;
+    assert_eq!(server.take_human_line_changes().as_deref(), Some("1"));
 }

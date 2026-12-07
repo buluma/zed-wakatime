@@ -43,6 +43,47 @@ struct Event {
     cursor_pos: Option<u64>,
 }
 
+// Larger single changes are treated as pastes, not typed code (matches vscode-wakatime).
+const MAX_HUMAN_LINE_CHANGE: i64 = 50;
+
+#[derive(Default, Debug)]
+struct HumanLineChanges {
+    lines: i64,
+    typed: bool,
+}
+
+impl HumanLineChanges {
+    // Zed delivers keystrokes, deletions and pastes as a single content change, but a
+    // reload of a file edited on disk (e.g. by an AI agent) as one change per diff hunk.
+    // Count only single-change notifications so those reloads are not attributed to
+    // the human; simultaneous multi-cursor edits are skipped as a result.
+    fn record(&mut self, changes: &[TextDocumentContentChangeEvent]) {
+        let [change] = changes else {
+            return;
+        };
+        let Some(range) = change.range else {
+            return;
+        };
+
+        let added = change.text.matches('\n').count() as i64;
+        let removed = i64::from(range.end.line.saturating_sub(range.start.line));
+        let lines = added - removed;
+
+        if lines <= MAX_HUMAN_LINE_CHANGE {
+            self.lines += lines;
+        }
+
+        if change.text.chars().count() == 1 || change.text.is_empty() {
+            self.typed = true;
+        }
+    }
+
+    // Like vscode-wakatime, report nothing unless something was typed in the file.
+    fn take(self) -> Option<i64> {
+        (self.typed && self.lines != 0).then_some(self.lines)
+    }
+}
+
 #[derive(Debug)]
 struct CurrentFile {
     uri: String,
@@ -58,6 +99,8 @@ struct WakatimeLanguageServer {
     current_file: Mutex<CurrentFile>,
     // Only didOpen carries the language ID; retain it for later changes and saves.
     document_languages: Mutex<HashMap<url::Url, String>>,
+    // Accumulated per entity until that file's next heartbeat is actually sent.
+    human_line_changes: Mutex<HashMap<String, HumanLineChanges>>,
     platform: ArcSwap<String>,
     work_done_progress: AtomicBool,
 }
@@ -282,6 +325,11 @@ impl WakatimeLanguageServer {
             command.arg("--cursorpos").arg(cursor_pos.to_string());
         }
 
+        let human_line_changes = self.human_line_changes.lock().await.remove(&event.uri);
+        if let Some(lines) = human_line_changes.and_then(HumanLineChanges::take) {
+            command.arg("--human-line-changes").arg(lines.to_string());
+        }
+
         self.client
             .log_message(
                 MessageType::LOG,
@@ -423,8 +471,15 @@ impl LanguageServer for WakatimeLanguageServer {
             .await
             .get(&params.text_document.uri)
             .cloned();
+        let uri = extract_uri_string(&params.text_document.uri);
+        self.human_line_changes
+            .lock()
+            .await
+            .entry(uri.clone())
+            .or_default()
+            .record(&params.content_changes);
         let event = Event {
-            uri: extract_uri_string(&params.text_document.uri),
+            uri,
             is_write: false,
             lineno: params
                 .content_changes
@@ -524,6 +579,7 @@ async fn main() {
             platform: ArcSwap::from_pointee(String::new()),
             work_done_progress: AtomicBool::new(false),
             document_languages: Mutex::new(HashMap::new()),
+            human_line_changes: Mutex::new(HashMap::new()),
             current_file: Mutex::new(CurrentFile {
                 uri: String::new(),
                 timestamp: Timestamp::now(),
